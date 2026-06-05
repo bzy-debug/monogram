@@ -29,7 +29,8 @@ interface TmGrammar {
   $schema: string;
   name: string;
   scopeName: string;
-  patterns: ({ include: string })[];
+  fileTypes?: string[];
+  patterns: TmPattern[];
   repository: Record<string, TmPattern>;
 }
 
@@ -95,6 +96,7 @@ const UNICODE_ID_CONTINUE = '\\p{L}\\p{Nl}\\p{Nd}\\p{Mn}\\p{Mc}\\p{Pc}';
 function unicodeWidenIdentPattern(identRegex: string): string {
   return identRegex.replace(/\[[^\]]*\]/g, cls => {
     if (!/[_$]/.test(cls)) return cls;                   // not an identifier class (e.g. hex) — leave alone
+    if (/\\u\{?[0-9a-fA-F]/.test(cls)) return cls;        // already declares Unicode ranges; preserve case boundaries
     const add = /0-9/.test(cls) ? UNICODE_ID_CONTINUE : UNICODE_ID_START;
     return cls.slice(0, -1) + add + ']';                 // insert before the closing `]`
   });
@@ -656,6 +658,10 @@ function buildOperandStartClass(grammar: CstGrammar, identRegex: string): string
     if (tok.string || tok.template) {
       const first = tok.pattern[0] === '\\' ? tok.pattern[1] : tok.pattern[0];
       if (first && !/[a-zA-Z0-9]/.test(first)) chars.add(first);
+    }
+    if (tok.operandStart) {
+      const first = tok.pattern[0] === '\\' ? tok.pattern[1] : tok.pattern[0];
+      if (first && !/[a-zA-Z0-9[]/.test(first)) chars.add(first);
     }
   }
   // Grouping/opening brackets that begin a grouped type or value.
@@ -3661,6 +3667,81 @@ function expressionKeywords(grammar: CstGrammar): Set<string> {
   return kw;
 }
 
+function detectBindingIntroducers(
+  grammar: CstGrammar,
+  scopeOverrides: Map<string, string[]>,
+): [string, string[]][] {
+  const bindingRules = new Set(grammar.rules.filter(r => r.flags.includes('binding')).map(r => r.name));
+  const seen = new Set<string>();
+  const result: [string, string[]][] = [];
+
+  const isBindingSlot = (expr: RuleExpr): boolean => {
+    switch (expr.type) {
+      case 'ref':
+        return bindingRules.has(expr.name);
+      case 'sep':
+        return isBindingSlot(expr.element);
+      case 'alt':
+        return expr.items.some(isBindingSlot);
+      case 'group':
+      case 'quantifier':
+        return isBindingSlot(expr.body);
+      default:
+        return false;
+    }
+  };
+
+  for (const rule of grammar.rules) {
+    for (const seq of expandAlts(rule.body)) {
+      for (let index = 0; index < seq.length - 1; index++) {
+        const item = seq[index];
+        if (item.type !== 'literal' || !isKeywordLiteral(item.value)) continue;
+
+        const scopes = scopeOverrides.get(item.value);
+        if (!scopes?.some(scope => scope.startsWith('storage.type'))) continue;
+
+        if (!isBindingSlot(seq[index + 1])) continue;
+
+        if (!seen.has(item.value)) {
+          seen.add(item.value);
+          result.push([item.value, scopes]);
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+interface NamespaceValueDecl {
+  keyword: string;
+  keywordScope: string;
+}
+
+function explicitNamespaceValueDecls(
+  grammar: CstGrammar,
+  scopeOverrides: Map<string, string[]>,
+): NamespaceValueDecl[] {
+  const seen = new Set<string>();
+  const result: NamespaceValueDecl[] = [];
+
+  for (const rule of grammar.rules.filter(r => r.flags.includes('namespace'))) {
+    for (const seq of expandAlts(rule.body)) {
+      if (seq.length < 2) continue;
+      const first = seq[0];
+      if (first.type !== 'literal' || !isKeywordLiteral(first.value)) continue;
+      const scopes = scopeOverrides.get(first.value);
+      const keywordScope = scopes?.find(scope => scope.startsWith('storage.type'));
+      if (!keywordScope) continue;
+      if (seen.has(first.value)) continue;
+      seen.add(first.value);
+      result.push({ keyword: first.value, keywordScope });
+    }
+  }
+
+  return result;
+}
+
 /** The leading keyword alternation a pattern is anchored on (`\b(const)…`, `\b(in|for|…)…`),
  *  or null if it doesn't start by matching a keyword (lexical / operator / member-access). */
 function leadingKeywordAnchors(re: string | undefined): string[] | null {
@@ -3673,10 +3754,11 @@ function leadingKeywordAnchors(re: string | undefined): string[] | null {
  *  includes anchored solely on statement keywords, narrow mixed keyword groups to their
  *  expression members, keep everything lexical/operator. Mutates `repository` (adds the
  *  `#expression` entry + any `#expr-*` narrowed-group copies). */
-function deriveExpressionEntry(grammar: CstGrammar, orderedPatterns: { include: string }[], repository: Record<string, TmPattern>): void {
+function deriveExpressionEntry(grammar: CstGrammar, orderedPatterns: TmPattern[], repository: Record<string, TmPattern>): void {
   const exprKw = expressionKeywords(grammar);
   const exprPatterns: { include: string }[] = [];
   for (const { include } of orderedPatterns) {
+    if (!include) continue;
     const key = include.slice(1);
     const entry = repository[key];
     const anchors = entry ? leadingKeywordAnchors(entry.begin ?? entry.match) : null;
@@ -3744,7 +3826,7 @@ function rewriteRepoRefs(node: unknown, rename: Map<string, string>): void {
 function applyCanonicalRepoNames(
   grammar: CstGrammar,
   repository: Record<string, TmPattern>,
-  topPatterns: { include: string }[],
+  topPatterns: TmPattern[],
 ): void {
   const map = grammar.canonicalRepoNames;
   if (!map) return;
@@ -4094,6 +4176,30 @@ export function generateTmLanguage(grammar: CstGrammar, langName: string): TmGra
     }
   }
 
+  for (const tok of grammar.tokens.filter(t => t.propertyName)) {
+    const key = `${tok.name.toLowerCase()}-property-name`;
+    const pattern = tok.identifier ? unicodeWidenIdentPattern(tok.pattern) : tok.pattern;
+    repository[key] = {
+      match: `${pattern}(?=\\s*[:=])`,
+      name: `support.type.property-name.${langName}`,
+    };
+    topPatterns.push({ include: `#${key}` });
+  }
+
+  for (const decl of explicitNamespaceValueDecls(grammar, scopeOverrides)) {
+    const key = `${decl.keyword}-namespace-declaration`;
+    repository[key] = {
+      name: `meta.${decl.keyword}.${langName}`,
+      begin: `\\b(${escapeRegex(decl.keyword)})\\b\\s+`,
+      beginCaptures: {
+        '1': { name: `${decl.keywordScope}.${langName}` },
+      },
+      end: '$',
+      contentName: `entity.name.namespace.${langName}`,
+    };
+    topPatterns.push({ include: `#${key}` });
+  }
+
   const typeRuleNames = new Set(
     grammar.rules.filter(r => r.flags.includes('type')).map(r => r.name)
   );
@@ -4188,11 +4294,15 @@ export function generateTmLanguage(grammar: CstGrammar, langName: string): TmGra
   // reference it via `{ include: '#type-inner' }`.  No shared mutable array;
   // later injections rebuild the patterns array non-destructively.
   // Type operators are derived from @type rule literals.
+  const typeTokenIncludes = grammar.tokens
+    .filter(tok => tok.typeName)
+    .map(tok => ({ include: `#${tok.name.toLowerCase()}` }));
   const typeInnerPats: (TmPattern | { include: string })[] = [
     ...(repository['generic-type'] ? [{ include: '#generic-type' }] : []),
     ...(repository['type-object-type'] ? [{ include: '#type-object-type' }] : []),
     ...(repository['type-paren'] ? [{ include: '#type-paren' }] : []),
     ...(repository['type-predicate'] ? [{ include: '#type-predicate' }] : []),
+    ...typeTokenIncludes,
     { include: '#simple-type' },
   ];
   // Union/intersection operators — only if present in @type rules
@@ -4868,7 +4978,7 @@ export function generateTmLanguage(grammar: CstGrammar, langName: string): TmGra
   //     ident before `:` is the property KEY, `...` is rest, and `= expr` is a default
   //     value (a normal expression — its idents are NOT bindings), nested patterns
   //     recurse. Matches the official object/array-binding-pattern scopes.
-  const bindIntroducers = [...scopeOverrides].filter(([, scopes]) => scopes.includes('storage.type'));
+  const bindIntroducers = detectBindingIntroducers(grammar, scopeOverrides);
   if (bindIntroducers.length) {
     // `variable.other.constant` / `variable.other.readwrite` are TextMate conventions, not
     // language words; the readwrite leaf mirrors the identifier catch-all (see above).
@@ -5295,12 +5405,12 @@ export function generateTmLanguage(grammar: CstGrammar, langName: string): TmGra
         }
       }
 
-      // Property access: obj.prop → entity.other.property
+      // Property access: obj.prop -> variable.other.property
       repository['property-access'] = {
         match: `${propLookbehind}(\\.)\\s*(${identPattern})`,
         captures: {
           '1': { name: dotScope.includes(langName) ? dotScope : `${dotScope}.${langName}` },
-          '2': { name: `entity.other.property.${langName}` },
+          '2': { name: `variable.other.property.${langName}` },
         },
       };
       topPatterns.push({ include: '#property-access' });
@@ -5318,12 +5428,12 @@ export function generateTmLanguage(grammar: CstGrammar, langName: string): TmGra
       };
       topPatterns.push({ include: '#optional-method-call' });
 
-      // Optional property access: obj?.prop → entity.other.property
+      // Optional property access: obj?.prop -> variable.other.property
       repository['optional-property-access'] = {
         match: `(\\?\\.)\\s*(${identPattern})`,
         captures: {
           '1': { name: optScope.includes(langName) ? optScope : `${optScope}.${langName}` },
-          '2': { name: `entity.other.property.${langName}` },
+          '2': { name: `variable.other.property.${langName}` },
         },
       };
       topPatterns.push({ include: '#optional-property-access' });
@@ -5422,7 +5532,7 @@ export function generateTmLanguage(grammar: CstGrammar, langName: string): TmGra
     const typeTerminators = new Set<string>(typeKws);
     for (const [kw, scopes] of scopeOverrides) {
       if (isKeywordLiteral(kw) && scopes.some(s =>
-        s.startsWith('keyword.control') || s.startsWith('keyword.operator'))) {
+        s.startsWith('keyword.control') || s.startsWith('keyword.operator') || s.startsWith('storage.'))) {
         typeTerminators.add(kw);
       }
     }
@@ -5894,6 +6004,7 @@ export function generateTmLanguage(grammar: CstGrammar, langName: string): TmGra
     const entry = repository[key];
     const scope = entry?.name ?? '';
     if (scope.startsWith('comment.')) return 0;
+    if (key.includes('property-name')) return 0.8;
     if (scope.startsWith('string.')) return 1;
     if (scope.includes('entity.name.function.decorator')) return 1.5;
     if (key === 'type-annotation-var' || key === 'type-annotation-return') return 1.8;
@@ -5913,6 +6024,7 @@ export function generateTmLanguage(grammar: CstGrammar, langName: string): TmGra
     if (scope.includes('constant.numeric')) return 3; // stable sort preserves DSL token order
     if (scope.includes('keyword.operator') && key.startsWith('scope-')) return 4;
     if (scope.includes('keyword.control')) return 5;
+    if (scope.includes('entity.name.type')) return 5.8;
     if (scope.includes('storage.') || scope.includes('keyword.other')) return 6;
     if (scope.includes('constant.language')) return 7;
     if (scope.includes('variable.language')) return 7.5;
@@ -5930,7 +6042,7 @@ export function generateTmLanguage(grammar: CstGrammar, langName: string): TmGra
     return 12;
   }
 
-  const orderedPatterns = [...new Set(topPatterns.map(p => p.include))]
+  const orderedPatterns: TmPattern[] = [...new Set(topPatterns.map(p => p.include))]
     .sort((a, b) => scopeOrder(a) - scopeOrder(b))
     .map(include => ({ include }));
 
@@ -5949,6 +6061,7 @@ export function generateTmLanguage(grammar: CstGrammar, langName: string): TmGra
     $schema: 'https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json',
     name: grammarName,
     scopeName,
+    ...(grammar.fileTypes ? { fileTypes: grammar.fileTypes } : {}),
     patterns: orderedPatterns,
     repository,
   };

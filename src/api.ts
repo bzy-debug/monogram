@@ -25,6 +25,9 @@ interface TokenOptions {
     postfixAfterValueTexts?: string[];
   };
   string?: boolean;
+  propertyName?: boolean;
+  typeName?: boolean;
+  operandStart?: boolean;
 }
 
 export class TokenRef {
@@ -45,6 +48,8 @@ export function token(pattern: RegExp, opts?: TokenOptions): TokenRef {
 
 interface RuleOptions {
   type?: boolean;
+  binding?: boolean;
+  namespace?: boolean;
 }
 
 type Element = string | TokenRef | RuleRef | Marker | Combinator;
@@ -328,6 +333,7 @@ interface GrammarConfig {
   aliasScopes?: { scope: string; file: string }[];  // extra grammars re-exposing this one under another scopeName (e.g. text.html.derivative)
   canonicalRepoNames?: Record<string, string | string[]>;  // official repo KEY NAME → structural key(s) for the SAME construct; gen-tm RENAMES the structural key (or synthesises a union wrapper) to emit the official name natively (the 限制器; see CstGrammar.canonicalRepoNames)
   manifest?: import('./types.ts').ContributesManifest;  // VS Code `contributes` packaging (emits a pasteable snippet)
+  fileTypes?: string[];  // TextMate metadata: file extensions/names associated with this grammar
 }
 
 export function defineGrammar(config: GrammarConfig): CstGrammar & { name: string; scopeName?: string } {
@@ -362,6 +368,9 @@ export function defineGrammar(config: GrammarConfig): CstGrammar & { name: strin
         postfixAfterValueTexts: tok.opts.regexContext.postfixAfterValueTexts ?? [],
       },
       string: tok.opts.string,
+      propertyName: tok.opts.propertyName,
+      typeName: tok.opts.typeName,
+      operandStart: tok.opts.operandStart,
     };
   });
 
@@ -372,10 +381,15 @@ export function defineGrammar(config: GrammarConfig): CstGrammar & { name: strin
 
   const rules: RuleDecl[] = Object.entries(config.rules).map(([name, r]) => {
     const alts = r.def(r);
+    const flags = [
+      ...(r.opts.type ? ['type'] : []),
+      ...(r.opts.binding ? ['binding'] : []),
+      ...(r.opts.namespace ? ['namespace'] : []),
+    ];
     return {
       name,
       body: convertAlternatives(alts, names),
-      flags: r.opts.type ? ['type'] : [],
+      flags,
     };
   });
 
@@ -393,5 +407,5 @@ export function defineGrammar(config: GrammarConfig): CstGrammar & { name: strin
     }
   }
 
-  return { name: config.name, scopeName: config.scopeName, tokens, precs, rules, scopeOverrides, markup: config.markup, expressionRule: config.expression ? names.get(config.expression) : undefined, aliasScopes: config.aliasScopes, canonicalRepoNames: config.canonicalRepoNames, manifest: config.manifest };
+  return { name: config.name, scopeName: config.scopeName, tokens, precs, rules, scopeOverrides, markup: config.markup, expressionRule: config.expression ? names.get(config.expression) : undefined, aliasScopes: config.aliasScopes, canonicalRepoNames: config.canonicalRepoNames, manifest: config.manifest, fileTypes: config.fileTypes };
 }

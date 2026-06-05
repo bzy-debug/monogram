@@ -277,20 +277,20 @@ const ArrayBindingElement = rule($ => [
 const BindingPattern = rule($ => [
   ['{', sep(BindingProperty, ','), '}'],                  // { a, b: c, ...rest }
   ['[', opt(ArrayBindingElement), many(',', opt(ArrayBindingElement)), ']'],  // [a, , b, ...rest]
-]);
+], { binding: true });
 
 // ── Bindings & Parameters ──
 
 const Binding = rule($ => [
   [alt([notReserved, Ident], BindingPattern), opt('=', Expr)],
-]);
+], { binding: true });
 
 // A binding in a for-head: identical to Binding except the initializer is a
 // no-`in` expression, so `for (var a = 1 in xs)` reads `a = 1` then the for-in
 // `in` (TS's [~In] grammar), rather than greedily parsing `1 in xs`.
 const ForBinding = rule($ => [
   [alt([notReserved, Ident], BindingPattern), opt('=', exclude('in', Expr))],
-]);
+], { binding: true });
 
 const Param = rule($ => {
   const body = alt(

@@ -12,6 +12,9 @@ export interface TokenDecl {
   template?: TemplateDelimiters; // a template-literal token: engine tokenizes interpolation holes.
   regexContext?: RegexContext;   // a `regex`-flagged token: when `/` is a regex vs division.
   string?: boolean;              // a string-literal token: its delimiters drive editor auto-close/surround.
+  propertyName?: boolean;        // TextMate: emit a property-key rule for this token before ':' / '='.
+  typeName?: boolean;            // TextMate: include this token in generated type contexts.
+  operandStart?: boolean;        // TextMate: this token can begin an operand after contextual operators.
 }
 
 /** Delimiters an interpolated template literal is made of (e.g. JS: `` ` ``, `${`, `}`). */
@@ -282,6 +285,8 @@ export interface CstGrammar {
   // vuejs/language-tools' files). All DATA the grammar declares; gen emits a pasteable
   // `<name>.contributes.json` snippet. Absent → no manifest emitted.
   manifest?: ContributesManifest;
+  // TextMate grammar metadata. This is packaging/association data, not syntax.
+  fileTypes?: string[];
 }
 
 /** VS Code `contributes` packaging for a grammar. The emitter pairs this with what it
